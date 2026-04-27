@@ -1,7 +1,10 @@
 package analyzer
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -158,4 +161,109 @@ func TestFormatProgress(t *testing.T) {
 	if got != want {
 		t.Fatalf("FormatProgress() = %q, want %q", got, want)
 	}
+}
+
+func TestDefaultRiskConfig(t *testing.T) {
+	config := DefaultRiskConfig()
+
+	if config.BigKeyBytes != 1024*1024 {
+		t.Fatalf("BigKeyBytes = %d, want 1048576", config.BigKeyBytes)
+	}
+	if config.PrefixBytes != 1024*1024*1024 {
+		t.Fatalf("PrefixBytes = %d, want 1073741824", config.PrefixBytes)
+	}
+	if config.NoExpireRatio != 0.8 {
+		t.Fatalf("NoExpireRatio = %f, want 0.8", config.NoExpireRatio)
+	}
+}
+
+func TestAggregateStatNoExpireRatio(t *testing.T) {
+	stat := AggregateStat{Count: 4, NoExpireCount: 3}
+
+	if got := stat.NoExpireRatio(); got != 0.75 {
+		t.Fatalf("NoExpireRatio() = %f, want 0.75", got)
+	}
+
+	empty := AggregateStat{}
+	if got := empty.NoExpireRatio(); got != 0 {
+		t.Fatalf("empty NoExpireRatio() = %f, want 0", got)
+	}
+}
+
+func TestBuildRisksDetectsBigKeyPrefixAndNoExpireRisks(t *testing.T) {
+	summary := NewSummary(2, 10)
+	summary.Add(KeyStat{Key: "user:profile:1", Type: "hash", Bytes: 200, TTLSeconds: -1, ExpireStatus: ExpireStatusNoExpire})
+	summary.Add(KeyStat{Key: "user:profile:2", Type: "hash", Bytes: 100, TTLSeconds: -1, ExpireStatus: ExpireStatusNoExpire})
+	summary.Add(KeyStat{Key: "cache:item:1", Type: "string", Bytes: 20, TTLSeconds: 60, ExpireStatus: ExpireStatusHasExpire})
+
+	risks := summary.BuildRisks(RiskConfig{
+		BigKeyBytes:   150,
+		PrefixBytes:   250,
+		NoExpireRatio: 0.8,
+	})
+
+	assertRiskExists(t, risks, RiskTypeBigKey, RiskLevelHigh, "user:profile:1")
+	assertRiskExists(t, risks, RiskTypePrefixMemory, RiskLevelHigh, "user:profile")
+	assertRiskExists(t, risks, RiskTypePrefixNoExpire, RiskLevelMedium, "user:profile")
+	assertRiskExists(t, risks, RiskTypeTypeNoExpire, RiskLevelMedium, "hash")
+}
+
+func TestRenderMarkdownReportContainsGovernanceSections(t *testing.T) {
+	summary := NewSummary(2, 10)
+	summary.Add(KeyStat{Key: "user:profile:1", Type: "hash", Bytes: 200, TTLSeconds: -1, ExpireStatus: ExpireStatusNoExpire})
+
+	report := RenderMarkdownReport(summary, RiskConfig{
+		BigKeyBytes:   100,
+		PrefixBytes:   100,
+		NoExpireRatio: 0.8,
+	})
+
+	for _, want := range []string{
+		"# Redis Big Key 治理报告",
+		"## 扫描概览",
+		"## 风险摘要",
+		"## Top 大 key",
+		"## 治理建议",
+		"user:profile:1",
+		"big_key",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("markdown report missing %q:\n%s", want, report)
+		}
+	}
+}
+
+func TestWriteMarkdownReportWritesReportFile(t *testing.T) {
+	summary := NewSummary(2, 10)
+	summary.Add(KeyStat{Key: "user:profile:1", Type: "hash", Bytes: 200, TTLSeconds: -1, ExpireStatus: ExpireStatusNoExpire})
+	path := filepath.Join(t.TempDir(), "report.md")
+
+	err := WriteMarkdownReport(path, summary, RiskConfig{
+		BigKeyBytes:   100,
+		PrefixBytes:   100,
+		NoExpireRatio: 0.8,
+	})
+	if err != nil {
+		t.Fatalf("WriteMarkdownReport() error = %v", err)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	if !strings.Contains(string(content), "# Redis Big Key 治理报告") {
+		t.Fatalf("report content missing title:\n%s", content)
+	}
+}
+
+func assertRiskExists(t *testing.T, risks []RiskItem, riskType RiskType, level RiskLevel, target string) {
+	t.Helper()
+
+	for _, risk := range risks {
+		if risk.Type == riskType && risk.Level == level && risk.Target == target {
+			return
+		}
+	}
+
+	t.Fatalf("risk %s/%s/%s not found in %#v", riskType, level, target, risks)
 }

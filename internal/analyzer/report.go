@@ -31,6 +31,13 @@ type AggregateStat struct {
 	NoExpireCount int64
 }
 
+func (s AggregateStat) NoExpireRatio() float64 {
+	if s.Count == 0 {
+		return 0
+	}
+	return float64(s.NoExpireCount) / float64(s.Count)
+}
+
 type Summary struct {
 	ScannedKeys     int64
 	StatKeys        int64
@@ -43,6 +50,46 @@ type Summary struct {
 
 	prefixDepth int
 	top         *TopKeys
+}
+
+type RiskConfig struct {
+	BigKeyBytes   int64
+	PrefixBytes   int64
+	NoExpireRatio float64
+}
+
+func DefaultRiskConfig() RiskConfig {
+	return RiskConfig{
+		BigKeyBytes:   1024 * 1024,
+		PrefixBytes:   1024 * 1024 * 1024,
+		NoExpireRatio: 0.8,
+	}
+}
+
+type RiskType string
+
+const (
+	RiskTypeBigKey         RiskType = "big_key"
+	RiskTypePrefixMemory   RiskType = "prefix_memory"
+	RiskTypePrefixNoExpire RiskType = "prefix_no_expire"
+	RiskTypeTypeNoExpire   RiskType = "type_no_expire"
+)
+
+type RiskLevel string
+
+const (
+	RiskLevelHigh   RiskLevel = "high"
+	RiskLevelMedium RiskLevel = "medium"
+)
+
+type RiskItem struct {
+	Type          RiskType
+	Level         RiskLevel
+	Target        string
+	Bytes         int64
+	Count         int64
+	NoExpireRatio float64
+	Suggestion    string
 }
 
 type Progress struct {
@@ -128,6 +175,96 @@ func (s *Summary) TopKeys() []KeyStat {
 	return s.top.Sorted()
 }
 
+func (s *Summary) BuildRisks(config RiskConfig) []RiskItem {
+	risks := make([]RiskItem, 0)
+
+	for _, key := range s.TopKeys() {
+		if config.BigKeyBytes > 0 && key.Bytes >= config.BigKeyBytes {
+			risks = append(risks, RiskItem{
+				Type:       RiskTypeBigKey,
+				Level:      RiskLevelHigh,
+				Target:     key.Key,
+				Bytes:      key.Bytes,
+				Count:      1,
+				Suggestion: "检查该 key 的业务写入模型，优先拆分结构或缩短保留周期。",
+			})
+		}
+	}
+
+	for _, prefix := range s.SortedPrefixSummaries() {
+		if config.PrefixBytes > 0 && prefix.Bytes >= config.PrefixBytes {
+			risks = append(risks, RiskItem{
+				Type:          RiskTypePrefixMemory,
+				Level:         RiskLevelHigh,
+				Target:        prefix.Name,
+				Bytes:         prefix.Bytes,
+				Count:         prefix.Count,
+				NoExpireRatio: prefix.NoExpireRatio(),
+				Suggestion:    "按业务前缀排查写入来源，评估拆分 key、压缩 value 或迁移冷数据。",
+			})
+		}
+		if config.NoExpireRatio > 0 && prefix.Count > 0 && prefix.NoExpireRatio() >= config.NoExpireRatio {
+			risks = append(risks, RiskItem{
+				Type:          RiskTypePrefixNoExpire,
+				Level:         RiskLevelMedium,
+				Target:        prefix.Name,
+				Bytes:         prefix.Bytes,
+				Count:         prefix.Count,
+				NoExpireRatio: prefix.NoExpireRatio(),
+				Suggestion:    "为该业务前缀确认保留策略，能过期的数据应补充 TTL。",
+			})
+		}
+	}
+
+	for _, typeStat := range s.SortedTypeSummaries() {
+		if config.NoExpireRatio > 0 && typeStat.Count > 0 && typeStat.NoExpireRatio() >= config.NoExpireRatio {
+			risks = append(risks, RiskItem{
+				Type:          RiskTypeTypeNoExpire,
+				Level:         RiskLevelMedium,
+				Target:        typeStat.Name,
+				Bytes:         typeStat.Bytes,
+				Count:         typeStat.Count,
+				NoExpireRatio: typeStat.NoExpireRatio(),
+				Suggestion:    "检查该 Redis 类型对应的业务场景，区分永久数据和可淘汰缓存。",
+			})
+		}
+	}
+
+	sort.SliceStable(risks, func(i, j int) bool {
+		if risks[i].Level != risks[j].Level {
+			return riskLevelRank(risks[i].Level) < riskLevelRank(risks[j].Level)
+		}
+		if risks[i].Bytes == risks[j].Bytes {
+			return risks[i].Target < risks[j].Target
+		}
+		return risks[i].Bytes > risks[j].Bytes
+	})
+	return risks
+}
+
+func CountRisksByLevel(risks []RiskItem) (high int, medium int) {
+	for _, risk := range risks {
+		switch risk.Level {
+		case RiskLevelHigh:
+			high++
+		case RiskLevelMedium:
+			medium++
+		}
+	}
+	return high, medium
+}
+
+func riskLevelRank(level RiskLevel) int {
+	switch level {
+	case RiskLevelHigh:
+		return 0
+	case RiskLevelMedium:
+		return 1
+	default:
+		return 2
+	}
+}
+
 func (s *Summary) Progress(cursor uint64) Progress {
 	return Progress{
 		ScannedKeys: s.ScannedKeys,
@@ -192,6 +329,26 @@ func (s *Summary) Print(w io.Writer, topLimit int) {
 	}
 }
 
+func (s *Summary) PrintRiskSummary(w io.Writer, risks []RiskItem, reportPath string) {
+	high, medium := CountRisksByLevel(risks)
+	fmt.Fprintln(w, "\n治理风险摘要:")
+	fmt.Fprintf(w, "高风险: %d，中风险: %d\n", high, medium)
+	for i, risk := range limitRisks(risks, 10) {
+		fmt.Fprintf(w, "%3d. [%s] %s target=%s memory=%s count=%d no_expire=%.2f%%\n",
+			i+1,
+			risk.Level,
+			risk.Type,
+			risk.Target,
+			FormatBytes(risk.Bytes),
+			risk.Count,
+			risk.NoExpireRatio*100,
+		)
+	}
+	if reportPath != "" {
+		fmt.Fprintf(w, "完整治理报告: %s\n", reportPath)
+	}
+}
+
 func FormatBytes(bytes int64) string {
 	const unit = 1024
 	if bytes < unit {
@@ -245,6 +402,13 @@ func limitAggregates(stats []AggregateStat, limit int) []AggregateStat {
 		return stats
 	}
 	return stats[:limit]
+}
+
+func limitRisks(risks []RiskItem, limit int) []RiskItem {
+	if limit <= 0 || len(risks) <= limit {
+		return risks
+	}
+	return risks[:limit]
 }
 
 type TopKeys struct {

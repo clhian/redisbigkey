@@ -26,6 +26,14 @@ func WriteCSVReports(dir string, summary *Summary) error {
 	return nil
 }
 
+func WriteMarkdownReport(path string, summary *Summary, config RiskConfig) error {
+	report := RenderMarkdownReport(summary, config)
+	if err := os.WriteFile(path, []byte(report), 0o644); err != nil {
+		return fmt.Errorf("write markdown report %s: %w", path, err)
+	}
+	return nil
+}
+
 func writeTopKeysCSV(path string, keys []KeyStat) error {
 	file, err := os.Create(path)
 	if err != nil {
